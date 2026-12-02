@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 // Validador WhatsApp v17 — DIGI + Vodafone
 "use strict";
-// .env opcional (sin dependencias); las variables del sistema (Railway) tienen prioridad
-try {
-  for (const l of require("fs").readFileSync(require("path").join(__dirname, ".env"), "utf-8").split(/\r?\n/)) {
-    const m = l.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
-    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].replace(/^(["'])(.*)\1$/, "$2");
-  }
-} catch (_) {}
+// Carga el .env (también acepta "_env" o "env" por si el nombre se cambió al subirlo)
+for (const name of [".env", "_env", "env"]) {
+  try {
+    for (const l of require("fs").readFileSync(require("path").join(__dirname, name), "utf-8").replace(/^\uFEFF/, "").split(/\r?\n/)) {
+      const m = l.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+      if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].replace(/^(["'])(.*)\1$/, "$2");
+    }
+    break;
+  } catch (_) {}
+}
 process.env.NTBA_FIX_350 = "1";
 process.env.NTBA_FIX_319 = "1";
 
@@ -22,7 +25,7 @@ const path = require("path");
 const TOKEN = (process.env.BOT_TOKEN || process.env.TELEGRAM_TOKEN || process.env.TOKEN || "").trim().replace(/^["']|["']$/g, "");
 if (!TOKEN || TOKEN.startsWith("PEGA_")) {
   const seen = Object.keys(process.env).filter(k => /TOKEN|BOT|ALLOWED|DATA_DIR|MAX_SCAN/i.test(k));
-  console.error("❌ Falta la variable BOT_TOKEN. Ponla en Railway → tu servicio → Variables (el .env no se sube).");
+  console.error("❌ Falta la variable BOT_TOKEN. No se encontró el archivo .env junto a index.js (revisa que se llame exactamente .env y esté en el repo).");
   console.error("Variables recibidas con nombre parecido:", seen.length ? seen.join(", ") : "ninguna");
   setTimeout(() => process.exit(1), 60000); // evita reinicios en bucle y spam de logs
   return;
