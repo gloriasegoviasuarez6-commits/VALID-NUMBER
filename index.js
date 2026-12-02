@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Validador WhatsApp v17 — DIGI + Vodafone
 "use strict";
-// Carga el .env (también acepta "_env" o "env" por si el nombre se cambió al subirlo)
+const fs = require("fs");
+const path = require("path");
 for (const name of [".env", "_env", "env"]) {
   try {
-    for (const l of require("fs").readFileSync(require("path").join(__dirname, name), "utf-8").replace(/^\uFEFF/, "").split(/\r?\n/)) {
-      const m = l.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    for (const line of fs.readFileSync(path.join(__dirname, name), "utf8").replace(/^\uFEFF/, "").split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
       if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].replace(/^(["'])(.*)\1$/, "$2");
     }
     break;
@@ -13,648 +13,438 @@ for (const name of [".env", "_env", "env"]) {
 }
 process.env.NTBA_FIX_350 = "1";
 process.env.NTBA_FIX_319 = "1";
-
 const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, makeCacheableSignalKeyStore, fetchLatestBaileysVersion } = require("@whiskeysockets/baileys");
 const TelegramBot = require("node-telegram-bot-api");
 const QRCode = require("qrcode");
 const pino = require("pino");
-const fs = require("fs");
-const path = require("path");
+const crypto = require("crypto");
 
-// ── CONFIG (todo por variables de entorno) ──
-const TOKEN = (process.env.BOT_TOKEN || process.env.TELEGRAM_TOKEN || process.env.TOKEN || "").trim().replace(/^["']|["']$/g, "");
-if (!TOKEN || TOKEN.startsWith("PEGA_")) {
-  const seen = Object.keys(process.env).filter(k => /TOKEN|BOT|ALLOWED|DATA_DIR|MAX_SCAN/i.test(k));
-  console.error("❌ Falta la variable BOT_TOKEN. No se encontró el archivo .env junto a index.js (revisa que se llame exactamente .env y esté en el repo).");
-  console.error("Variables recibidas con nombre parecido:", seen.length ? seen.join(", ") : "ninguna");
-  setTimeout(() => process.exit(1), 60000); // evita reinicios en bucle y spam de logs
-  return;
-}
+const TOKEN = (process.env.BOT_TOKEN || process.env.TELEGRAM_TOKEN || process.env.TOKEN || "").trim();
 const ALLOWED_USERNAME = (process.env.ALLOWED_USERNAME || "K11000K").toLowerCase();
 const RAW_ID = Number(process.env.ALLOWED_ID) || null;
-const ALLOWED_ID = RAW_ID > 0 ? RAW_ID : null;                      // ID de persona (positivo)
-const ALLOWED_CHAT = Number(process.env.ALLOWED_CHAT_ID) || (RAW_ID < 0 ? RAW_ID : null); // ID de grupo (negativo)
-const DATA_DIR = process.env.DATA_DIR || ".";
-const AUTH = path.join(DATA_DIR, "auth_session");
-const LISTS_DIR = path.join(DATA_DIR, "listas");
-
-const MAX_SCAN = Number(process.env.MAX_SCAN) || 1600;
-const BATCH = 20;
-const DELAY_MIN = 600, DELAY_MAX = 1400;
-const MAX_ERR = 3;            // lotes fallidos seguidos antes de pausar
-const MAX_ERR_PAUSES = 3;     // pausas seguidas antes de abortar
-const ERR_PAUSE_MS = 15000;
-const REST_EVERY = 250, REST_MS_MIN = 25000, REST_MS_MAX = 50000;
-const QR_MS = 60000, MAX_RECONN = 5;
-
-const PREFIJOS_DIGI = ["34614", "34624", "34641", "34642", "34643"];
-const PREFIJOS_VODAFONE = Array.from({ length: 100 }, (_, i) => `34${600 + i}`).filter(p => !PREFIJOS_DIGI.includes(p));
-
-// Aproximado: con la portabilidad un prefijo no garantiza el operador actual
-const PREFIJOS_MOVISTAR = ["608", "609", "618", "619", "628", "629", "638", "639", "648", "649", "658", "659", "668", "669", "678", "679", "688", "689", "698", "699"].map(x => "34" + x);
-const PREFIJOS_ORANGE = ["606", "616", "626", "636", "646", "656", "666", "676", "686", "696"].map(x => "34" + x);
-
-const isAllowedUser = u => !!u && (ALLOWED_ID ? u.id === ALLOWED_ID : (u.username || "").toLowerCase() === ALLOWED_USERNAME);
-const chatOk = id => !ALLOWED_CHAT || id > 0 || id === ALLOWED_CHAT; // privado siempre; grupos solo el configurado
-function authorized(u, chatId) {
-  const ok = isAllowedUser(u) && chatOk(chatId);
-  if (!ok) console.log(`[ACCESO] ignorado: user=${u?.id} @${u?.username || "-"} chat=${chatId}`);
-  return ok;
-}
-
-// ── ESTADO ──
+const ALLOWED_ID = RAW_ID > 0 ? RAW_ID : null;
+const ALLOWED_CHAT = Number(process.env.ALLOWED_CHAT_ID) || (RAW_ID < 0 ? RAW_ID : null);
+const DATA = path.resolve(process.env.DATA_DIR || ".");
+const AUTH_ROOT = path.join(DATA, "cuentas");
+const REGISTRY = path.join(AUTH_ROOT, "cuentas.json");
+const LISTS = path.join(DATA, "contactos_guardados");
+const MAX_CONTACTS = Math.min(5000, Math.max(1, Number(process.env.MAX_CONTACTS) || 1600));
+const MAX_BYTES = 1024 * 1024;
 const log = pino({ level: "silent" });
-let sock = null, connected = false, connecting = false;
-let qrTimer = null, qrMsgId = null, qrN = 0, reconnN = 0, reconnTimer = null;
-let lastChat = null, liveMsgId = null, liveMsgChat = null, selOp = "digi";
-let listCache = [], lastUpd = 0;
+const accounts = new Map();
+const users = new Map();
+const linking = new Map();
+const imports = new Map();
+const jobs = new Map();
+let activeId = null;
+let bot;
+let shuttingDown = false;
+let writeQueue = Promise.resolve();
 
-const val = {
-  on: false, stop: false, scanned: 0, valid: 0, skip: 0, err: 0, errRow: 0,
-  start: null, chat: null, mode: "leads", operator: "digi",
-  batchCount: 0, currentFile: null, lastErr: "", abort: ""
-};
-const checked = new Set();
-const names = new Map();
-const waitName = new Map();
-const usedNames = new Set();
+const allowed = (u, chat) => !!u && (ALLOWED_ID ? u.id === ALLOWED_ID : (u.username || "").toLowerCase() === ALLOWED_USERNAME) && (!ALLOWED_CHAT || chat > 0 || chat === ALLOWED_CHAT);
+const html = s => String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+const button = (text, callback_data) => ({ text, callback_data });
+const keyboard = rows => ({ inline_keyboard: rows });
+const back = () => keyboard([[button("🏠 Menú", "main")]]);
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const deadline = (p, ms) => { let timer; return Promise.race([p, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Tiempo de espera agotado")), ms); })]).finally(() => clearTimeout(timer)); };
+const isAdded = a => a.registered;
+const added = () => [...accounts.values()].filter(isAdded);
+const active = () => accounts.get(activeId);
+const busyAccount = id => [...jobs.values()].some(j => j.accountId === id);
 
-fs.mkdirSync(LISTS_DIR, { recursive: true });
-try {
-  for (const f of fs.readdirSync(LISTS_DIR)) if (f.endsWith(".txt")) usedNames.add(f.replace(/\.txt$/, "").toLowerCase());
-} catch (_) {}
-
-// ── TELEGRAM ──
-const bot = new TelegramBot(TOKEN, { polling: true });
-let warned409 = false;
-bot.on("polling_error", e => {
-  if (String(e.message).includes("409")) {
-    if (!warned409) { warned409 = true; console.error("[TG] 409: hay otra instancia del bot corriendo"); }
-    return;
-  }
-  console.error("[TG]", e.code || e.message);
-});
-bot.on("error", e => console.error("[TG]", e.message));
-bot.setMyCommands([
-  { command: "start", description: "Menú" }, { command: "conectar", description: "Vincular WhatsApp" },
-  { command: "validar", description: "Iniciar validación" }, { command: "estado", description: "Progreso" },
-  { command: "parar", description: "Detener" }, { command: "listas", description: "Mis listas" },
-  { command: "desconectar", description: "Cerrar sesión" }
-]).catch(() => {});
-
-// ── HELPERS ──
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-const timeout = (p, ms, fb = null) => { let t; return Promise.race([p, new Promise(r => { t = setTimeout(() => r(fb), ms); })]).finally(() => clearTimeout(t)); };
-const fmtTime = ms => { if (!ms || ms < 0) return "—"; const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s % 60}s`; };
-const randDelay = () => DELAY_MIN + Math.floor(Math.random() * (DELAY_MAX - DELAY_MIN));
-const randRest = () => REST_MS_MIN + Math.floor(Math.random() * (REST_MS_MAX - REST_MS_MIN));
-const pct = (a, b) => b > 0 ? ((a / b) * 100).toFixed(1) : "0.0";
-const esc = s => String(s).replace(/([_*`\[])/g, "\\$1"); // Markdown de Telegram
-const wipeAuth = () => { try { fs.rmSync(AUTH, { recursive: true, force: true }); } catch (_) {} };
-const hasCreds = () => { try { return !!JSON.parse(fs.readFileSync(path.join(AUTH, "creds.json"), "utf-8")).me; } catch (_) { return false; } };
-const countLines = fp => { try { return fs.readFileSync(fp, "utf-8").split("\n").filter(l => l.trim()).length; } catch (_) { return 0; } };
-const modeLabel = () => val.mode === "dedicados" ? "⭐ Dedicado" : "👥 Leads";
-
-function getOperatorLabel(o = val.operator) {
-  if (o === "vodafone") return "Vodafone 🔴";
-  if (o === "movistar") return "Movistar 🔵";
-  if (o === "orange") return "Orange 🟠";
-  if (o === "todos") return "Todos 🌐";
-  return "DIGI 🟣";
+function saveRegistry() {
+  const data = JSON.stringify({ activeId, accounts: [...accounts.values()].filter(isAdded).map(a => ({ id: a.id, phone: a.phone || "", registered: true })) }, null, 2);
+  // Las escrituras se serializan y el renombrado evita archivos a medias.
+  writeQueue = writeQueue.catch(() => {}).then(() => {
+    fs.writeFileSync(REGISTRY + ".tmp", data, { mode: 0o600 });
+    fs.renameSync(REGISTRY + ".tmp", REGISTRY);
+  });
+  return writeQueue;
 }
-function getOperatorPrefixes(o = val.operator) {
-  if (o === "vodafone") return PREFIJOS_VODAFONE;
-  if (o === "movistar") return PREFIJOS_MOVISTAR;
-  if (o === "orange") return PREFIJOS_ORANGE;
-  if (o === "todos") return [...new Set([...PREFIJOS_DIGI, ...PREFIJOS_VODAFONE, ...PREFIJOS_MOVISTAR, ...PREFIJOS_ORANGE])];
-  return PREFIJOS_DIGI;
+function accountState(id, meta = {}) {
+  return { id, phone: meta.phone || "", registered: !!meta.registered, sock: null, connected: false, connecting: false, attempt: 0, reconnects: 0, timer: null, qrTimer: null, qrMessage: null, chat: null, persist: Promise.resolve(), lastQR: null };
 }
-
-// ── ENVÍO: edita el mensaje "vivo"; si falla por otra causa, manda uno nuevo ──
-const PARSE_ERR = /can't parse entities/i, NOT_MOD = /not modified/i, TOO_MANY = /429|too many requests/i;
-
-async function tgSend(chat, txt, opts = {}) {
-  try { return await bot.sendMessage(chat, txt, { parse_mode: "Markdown", ...opts }); }
-  catch (e) {
-    if (PARSE_ERR.test(e.message)) { try { return await bot.sendMessage(chat, txt, opts); } catch (_) {} }
-    console.error("[TG send]", e.message); return null;
-  }
-}
-
-async function live(chat, txt, ex = {}, fresh = false) {
-  if (!chat) return null;
-  const rm = ex?.reply_markup;
-  const opts = rm ? { reply_markup: rm } : {};
-  if (!fresh && liveMsgId && liveMsgChat === chat) {
-    const base = { chat_id: chat, message_id: liveMsgId, ...opts };
-    try { return await bot.editMessageText(txt, { ...base, parse_mode: "Markdown" }); }
-    catch (e) {
-      const msg = e.message || "";
-      if (NOT_MOD.test(msg)) return true;
-      if (TOO_MANY.test(msg)) return null;
-      if (PARSE_ERR.test(msg)) { try { return await bot.editMessageText(txt, base); } catch (_) { return null; } }
-      // mensaje borrado u otro error → se envía uno nuevo
+function loadAccounts() {
+  fs.mkdirSync(AUTH_ROOT, { recursive: true });
+  fs.mkdirSync(LISTS, { recursive: true });
+  if (fs.existsSync(REGISTRY)) {
+    // Si el registro está dañado, no se sobrescribe ni se borran sesiones.
+    const data = JSON.parse(fs.readFileSync(REGISTRY, "utf8"));
+    if (!Array.isArray(data.accounts)) throw new Error("Registro de cuentas inválido");
+    for (const meta of data.accounts) {
+      if (!/^[a-zA-Z0-9_-]{1,48}$/.test(meta.id)) throw new Error("Identificador de cuenta inválido");
+      accounts.set(meta.id, accountState(meta.id, meta));
+    }
+    activeId = accounts.has(data.activeId) ? data.activeId : added()[0]?.id || null;
+  } else {
+    const legacy = path.join(DATA, "auth_session");
+    if (fs.existsSync(path.join(legacy, "creds.json"))) {
+      const creds = JSON.parse(fs.readFileSync(path.join(legacy, "creds.json"), "utf8"));
+      if (creds.me) {
+        fs.cpSync(legacy, path.join(AUTH_ROOT, "legacy"), { recursive: true, force: false, errorOnExist: true });
+        accounts.set("legacy", accountState("legacy", { registered: true, phone: (creds.me.id || "").split(":")[0].split("@")[0] }));
+        activeId = "legacy";
+      }
     }
   }
-  const m = await tgSend(chat, txt, opts);
-  if (m) { liveMsgId = m.message_id; liveMsgChat = chat; }
-  return m;
 }
 
-function editCaption(chat, msg, txt, rm) {
-  if (!chat) return Promise.resolve();
-  if (!msg) return live(chat, txt, rm ? { reply_markup: rm } : kb.main(), true);
-  return bot.editMessageCaption(txt, { chat_id: chat, message_id: msg, parse_mode: "Markdown", reply_markup: rm })
-    .catch(e => NOT_MOD.test(e.message || "") ? null : live(chat, txt, rm ? { reply_markup: rm } : kb.main(), true));
+async function send(chat, text, reply_markup = back()) {
+  try { return await bot.sendMessage(chat, text, { parse_mode: "HTML", reply_markup }); }
+  catch (e) { console.error("[Telegram]", e.message); return null; }
 }
-
-// ── TECLADOS ──
-const btn = (text, data) => ({ text, callback_data: data });
-const markup = rows => ({ reply_markup: { inline_keyboard: rows } });
-const kb = {
-  main: () => {
-    const r = [];
-    if (!connected) {
-      if (hasCreds()) r.push([btn("🔄 Reconectar", "reconnect")]);
-      r.push([btn("📱 Conectar WhatsApp", "new_session")]);
-    }
-    r.push([btn("🚀 Validar", "validate"), btn("📊 Estado", "status")]);
-    r.push([btn("📂 Listas", "my_lists")]);
-    if (connected) r.push([btn("🔌 Desconectar", "disconnect")]);
-    return markup(r);
-  },
-  cancel: () => ({ inline_keyboard: [[btn("❌ Cancelar", "cancel_qr")]] }),
-  operator: () => markup([
-    [btn("🟣 DIGI", "op_digi"), btn("🔴 Vodafone", "op_vodafone")],
-    [btn("🔵 Movistar", "op_movistar"), btn("🟠 Orange", "op_orange")],
-    [btn("🌐 Todos", "op_todos")], [btn("🔙 Menú", "main")]
-  ]),
-  mode: () => markup([
-    [btn("👥 Leads (todos)", "go_leads")], [btn("⭐ Dedicado (con nombre)", "go_dedicados")],
-    [btn("🔙 Operador", "validate")]
-  ]),
-  running: () => markup([[btn("📊 Estado", "status"), btn("⛔ Detener", "stop")]]),
-  done: () => markup([[btn("🚀 Nueva validación", "validate")], [btn("📂 Listas", "my_lists"), btn("🏠 Menú", "main")]])
-};
-
-// ── NÚMEROS ──
-function genNum() {
-  const p = getOperatorPrefixes();
-  return p[Math.floor(Math.random() * p.length)] + String(Math.floor(Math.random() * 1e6)).padStart(6, "0");
-}
-
-function saveNum(num, name, mode) {
-  if (!val.currentFile) return;
-  try {
-    const clean = name ? String(name).replace(/[\r\n|]+/g, " ").trim() : "";
-    fs.appendFileSync(val.currentFile, mode === "dedicados" && clean ? `+${num} | ${clean}\n` : `+${num}\n`, "utf-8");
-  } catch (e) { console.error("[SAVE]", e.message); }
-}
-
-function loadChecked() {
-  checked.clear();
-  try {
-    for (const f of fs.readdirSync(LISTS_DIR)) {
-      if (!f.endsWith(".txt")) continue;
-      try {
-        for (const l of fs.readFileSync(path.join(LISTS_DIR, f), "utf-8").split("\n")) {
-          const m = l.trim().match(/^\+?(\d{10,})/);
-          if (m) checked.add(m[1]);
-        }
-      } catch (_) {}
-    }
-  } catch (_) {}
-  console.log(`[LOAD] ${checked.size} previos`);
-}
-
-// ── WHATSAPP ──
-function destroy() {
-  clearTimeout(qrTimer); qrTimer = null;
-  clearTimeout(reconnTimer); reconnTimer = null;
-  qrMsgId = null; qrN = 0;
-  if (sock) { try { sock.ev.removeAllListeners(); sock.end(); } catch (_) { try { sock.ws?.close(); } catch (_) {} } sock = null; }
-  connected = false; connecting = false;
-}
-
-async function connectWA(chat, keepMsg = null) {
-  const to = () => chat || lastChat;
-  if (connecting) { if (chat) live(chat, "⏳ Conexión en curso..."); return; }
-  if (connected && sock) return;
-  destroy(); connecting = true; qrMsgId = keepMsg;
-
-  let state, save;
-  try { ({ state, saveCreds: save } = await useMultiFileAuthState(AUTH)); }
-  catch (e) {
-    connecting = false; console.error("[AUTH]", e.message);
-    if (to()) live(to(), "❌ Error al leer la sesión", kb.main(), true);
-    return;
+async function page(chat, text, reply_markup = back(), message) {
+  if (message?.message_id && !message.photo) {
+    try { return await bot.editMessageText(text, { chat_id: chat, message_id: message.message_id, parse_mode: "HTML", reply_markup }); }
+    catch (e) { if (/not modified/i.test(e.message)) return; }
   }
-
-  let ver;
-  try { ver = (await timeout(fetchLatestBaileysVersion(), 10000, null))?.version; } catch (_) {}
-
-  let s;
+  return send(chat, text, reply_markup);
+}
+function welcome(chat) {
+  const u = users.get(chat);
+  return `Bienvenido ${html(u?.username || u?.first_name || "usuario")} 🏧\n\n¿Qué deseas hacer?`;
+}
+function mainKeys() {
+  return added().length
+    ? keyboard([[button("Multicuenta", "multi"), button("Cuentas", "accounts"), button("Leads", "leads")]])
+    : keyboard([[button("Conectar", "add"), button("Leads", "leads")]]);
+}
+const showMenu = (chat, msg) => page(chat, welcome(chat), mainKeys(), msg);
+function showMulti(chat, msg) {
+  return page(chat, `👥 <b>Multicuenta</b>\n\nCuentas añadidas: ${added().length}\nCada cuenta conserva su propia sesión. Solo la cuenta activa se utiliza para comprobar tus contactos.`, keyboard([[button("➕ Añadir cuenta (QR)", "add")], [button("📱 Cuentas", "accounts"), button("🏠 Menú", "main")]]), msg);
+}
+function showAccounts(chat, msg) {
+  const rows = added().map(a => [button(`${a.id === activeId ? "⭐ " : ""}${a.connected ? "🟢" : "🔴"} ${a.phone ? "+" + a.phone : a.id}`, `account:${a.id}`)]);
+  rows.push([button("➕ Añadir cuenta", "add"), button("🏠 Menú", "main")]);
+  return page(chat, "📱 <b>Cuentas</b>\n\nSelecciona una cuenta para activarla, reconectarla o desvincularla.\n⭐ = activa · 🟢 = conectada · 🔴 = desconectada", keyboard(rows), msg);
+}
+function showAccount(chat, id, msg) {
+  const a = accounts.get(id);
+  if (!a?.registered) return showAccounts(chat, msg);
+  const rows = [];
+  if (activeId !== id) rows.push([button("⭐ Usar esta cuenta", `use:${id}`)]);
+  if (!a.connected) rows.push([button("🔄 Reconectar", `retry:${id}`)]);
+  rows.push([button("🔌 Desvincular esta cuenta", `remove:${id}`)], [button("🔙 Cuentas", "accounts")]);
+  return page(chat, `📱 <b>${html(a.phone ? "+" + a.phone : id)}</b>\n${a.connected ? "🟢 Conectada" : "🔴 Desconectada"}${activeId === id ? "\n⭐ Cuenta activa" : ""}`, keyboard(rows), msg);
+}
+function stopSocket(a) {
+  a.attempt++;
+  clearTimeout(a.timer); clearTimeout(a.qrTimer);
+  a.timer = a.qrTimer = null;
+  const s = a.sock;
+  a.sock = null; a.connected = false; a.connecting = false;
+  if (s) { try { s.ev.removeAllListeners(); s.end(); } catch (_) { try { s.ws?.close(); } catch (_) {} } }
+}
+async function deleteQR(a) {
+  const id = a.qrMessage; a.qrMessage = null;
+  if (id && a.chat) await bot.deleteMessage(a.chat, id).catch(() => {});
+}
+async function discardPending(a) {
+  stopSocket(a);
+  await deleteQR(a);
+  if (linking.get(a.chat) === a.id) linking.delete(a.chat);
+  if (!a.registered) {
+    accounts.delete(a.id);
+    await a.persist.catch(() => {});
+    fs.rmSync(path.join(AUTH_ROOT, a.id), { recursive: true, force: true });
+  }
+}
+async function connectAccount(a, chat) {
+  if (a.connected || a.connecting || shuttingDown) return;
+  stopSocket(a);
+  a.connecting = true;
+  if (chat) a.chat = chat;
+  const attempt = a.attempt;
+  const current = () => a.attempt === attempt && accounts.get(a.id) === a && !shuttingDown;
   try {
-    s = sock = makeWASocket({
-      auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, log) },
-      logger: log, printQRInTerminal: false,
-      browser: ["DIGI Bot", "Chrome", "22.0"],
-      connectTimeoutMs: 45000, defaultQueryTimeoutMs: 25000, keepAliveIntervalMs: 15000,
-      emitOwnEvents: false, markOnlineOnConnect: false, generateHighQualityLinkPreview: false,
-      ...(ver ? { version: ver } : {})
+    const { state, saveCreds } = await useMultiFileAuthState(path.join(AUTH_ROOT, a.id));
+    if (!current()) return;
+    let version;
+    try { version = (await deadline(fetchLatestBaileysVersion(), 10000))?.version; } catch (_) {}
+    if (!current()) return;
+    const s = a.sock = makeWASocket({ auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, log) }, logger: log, printQRInTerminal: false, browser: ["Contactos", "Chrome", "22.0"], markOnlineOnConnect: false, connectTimeoutMs: 45000, ...(version ? { version } : {}) });
+    s.ev.on("creds.update", () => {
+      if (!current()) return;
+      a.persist = a.persist.catch(() => {}).then(saveCreds);
+      a.persist.catch(e => console.error("[Sesión]", a.id, e.message));
+    });
+    s.ev.on("connection.update", update => {
+      handleConnection(a, s, update, current).catch(e => console.error("[Conexión]", a.id, e.message));
     });
   } catch (e) {
-    connecting = false; sock = null; console.error("[WA]", e.message);
-    if (to()) live(to(), "❌ Error de conexión", kb.main(), true);
-    return;
+    if (!current()) return;
+    stopSocket(a);
+    if (a.chat) await send(a.chat, `❌ No se pudo conectar la cuenta: ${html(e.message)}`);
+    if (!a.registered) await discardPending(a);
   }
-
-  const onContacts = cc => { for (const c of cc) { const n = c.notify || c.verifiedName || c.name; if (n) names.set(c.id, n); } };
-  s.ev.on("contacts.upsert", onContacts);
-  s.ev.on("contacts.update", onContacts);
-  s.ev.on("creds.update", save);
-
-  s.ev.on("connection.update", up => {
-    if (s !== sock) return;
-    const { connection, lastDisconnect, qr } = up;
-
-    if (qr) {
-      qrN++; clearTimeout(qrTimer);
-      qrTimer = setTimeout(() => {
-        if (connected) return;
-        const m = qrMsgId; destroy();
-        const t = "⏰ *QR expirado*\nPulsa 📱 Conectar.";
-        if (to() && m) editCaption(to(), m, t, kb.main().reply_markup);
-        else if (to()) live(to(), t, kb.main(), true);
-      }, QR_MS);
-
-      QRCode.toBuffer(qr, { scale: 8 }).then(async buf => {
-        const c = to();
-        if (!c || s !== sock || connected) return;
-        if (qrMsgId) { bot.deleteMessage(c, qrMsgId).catch(() => {}); qrMsgId = null; }
-        const cap = `📱 *Escanea el QR*${qrN > 1 ? ` (${qrN})` : ""}\nWhatsApp → Dispositivos vinculados → Vincular`;
-        const m = await bot.sendPhoto(c, buf, { caption: cap, parse_mode: "Markdown", reply_markup: kb.cancel() }, { filename: "qr.png", contentType: "image/png" })
-          .catch(e => { console.error("[QR]", e.message); return null; });
-        if (m) qrMsgId = m.message_id;
-      }).catch(e => console.error("[QR]", e.message));
+}
+async function handleConnection(a, s, update, current) {
+  if (!current() || s !== a.sock) return;
+  if (update.qr) {
+    a.lastQR = update.qr;
+    clearTimeout(a.qrTimer);
+    a.qrTimer = setTimeout(async () => {
+      if (!current() || a.connected) return;
+      await discardPending(a);
+      if (a.chat) await send(a.chat, "⏰ QR expirado. Puedes volver a intentarlo.", mainKeys());
+    }, 60000);
+    if (a.chat) {
+      const qr = update.qr;
+      const buffer = await QRCode.toBuffer(qr, { scale: 8 });
+      if (!current() || a.connected || a.lastQR !== qr) return;
+      await deleteQR(a);
+      const m = await bot.sendPhoto(a.chat, buffer, { caption: "📱 Escanea el QR\nWhatsApp → Dispositivos vinculados → Vincular", reply_markup: keyboard([[button("❌ Cancelar", `cancel:${a.id}`)]]) }, { filename: "qr.png", contentType: "image/png" });
+      if (!current() || a.connected || a.lastQR !== qr) { await bot.deleteMessage(a.chat, m.message_id).catch(() => {}); return; }
+      a.qrMessage = m.message_id;
     }
-
-    if (connection === "open") {
-      connected = true; connecting = false; reconnN = 0;
-      clearTimeout(qrTimer); qrTimer = null;
-      const m = qrMsgId; qrMsgId = null;
-      if (val.on) return; // reconexión en medio de una validación: sin ruido
-      const ph = (sock?.user?.id || "?").split(":")[0].split("@")[0];
-      const t = `✅ *Vinculado* · +${ph}`;
-      liveMsgId = null; liveMsgChat = null;
-      if (to() && m) editCaption(to(), m, t, kb.main().reply_markup);
-      else if (to()) live(to(), t, kb.main());
+  }
+  if (update.connection === "open") {
+    a.connected = true; a.connecting = false; a.reconnects = 0;
+    clearTimeout(a.qrTimer);
+    a.phone = (s.user?.id || "").split(":")[0].split("@")[0];
+    const duplicate = added().find(other => other.id !== a.id && other.phone && other.phone === a.phone);
+    if (duplicate) {
+      // No cerrar sesión en WhatsApp: podría invalidar la cuenta ya registrada.
+      await discardPending(a);
+      if (a.chat) await send(a.chat, "ℹ️ Esta cuenta ya estaba añadida. No se ha duplicado.", mainKeys());
+      return;
     }
-
-    if (connection === "close") {
-      const was = connected;
-      connected = false; connecting = false;
-      clearTimeout(qrTimer); qrTimer = null;
-      const code = lastDisconnect?.error?.output?.statusCode;
-      const savedQr = qrMsgId; qrMsgId = null;
-      console.log(`[WA] close code=${code} was=${was} ${lastDisconnect?.error?.message || ""}`);
-
-      const end = (t, wipe) => {
-        if (wipe) wipeAuth();
-        destroy();
-        if (to() && savedQr) editCaption(to(), savedQr, t, kb.main().reply_markup);
-        else if (to()) live(to(), t, kb.main(), true);
-      };
-
-      if (code === DisconnectReason.loggedOut || code === 403) return end("🔴 *Sesión cerrada*\nPulsa 📱 Conectar.", true);
-      if (code === DisconnectReason.badSession || code === DisconnectReason.multideviceMismatch) return end(`🚫 *Sesión inválida* (${code})\nPulsa 📱 Conectar.`, true);
-      if (code === DisconnectReason.connectionReplaced) return end("⚠️ *Sesión abierta en otro sitio*\nPulsa 🔄 Reconectar.", false);
-
-      const restart = code === DisconnectReason.restartRequired; // normal tras escanear el QR
-      if (!restart && !hasCreds()) return end("🔴 *Sin sesión*\nPulsa 📱 Conectar.", false);
-
-      reconnN++;
-      if (reconnN > MAX_RECONN) return end(`⚠️ *No se pudo reconectar* (${MAX_RECONN} intentos)\nPulsa 🔄 Reconectar.`, false);
-
-      const delay = !was ? 2000 : Math.min(5000 * Math.pow(1.5, reconnN - 1), 60000);
-      if (!was && savedQr) editCaption(to(), savedQr, "🔄 *Vinculando...*", kb.main().reply_markup);
-      else if (was && !val.on && to()) live(to(), `⚠️ *Reconectando* (${reconnN}/${MAX_RECONN})`);
-
-      try { s.ev.removeAllListeners(); } catch (_) {}
-      sock = null;
-      clearTimeout(reconnTimer);
-      reconnTimer = setTimeout(() => { connecting = false; connectWA(chat, savedQr).catch(e => console.error("[WA]", e.message)); }, delay);
+    a.registered = true;
+    if (!activeId) activeId = a.id;
+    if (linking.get(a.chat) === a.id) linking.delete(a.chat);
+    await saveRegistry();
+    await deleteQR(a);
+    if (a.chat) await showMenu(a.chat);
+  }
+  if (update.connection === "close") {
+    a.connected = false; a.connecting = false;
+    clearTimeout(a.qrTimer);
+    const code = update.lastDisconnect?.error?.output?.statusCode;
+    const fatal = [DisconnectReason.loggedOut, DisconnectReason.badSession, DisconnectReason.multideviceMismatch, DisconnectReason.connectionReplaced, 403].includes(code);
+    if (fatal || ++a.reconnects > 5) {
+      stopSocket(a);
+      await deleteQR(a);
+      if (a.chat) await send(a.chat, `⚠️ Cuenta ${html(a.phone ? "+" + a.phone : a.id)} desconectada. Revísala en Cuentas.`, mainKeys());
+      if (!a.registered) await discardPending(a);
+      return;
     }
-  });
-}
-
-// ── CHECK ──
-async function checkNums(nums) {
-  if (!sock || !connected) return nums.map(() => null);
-  try {
-    const FAIL = {};
-    const r = await timeout(sock.onWhatsApp(...nums), 25000, FAIL);
-    if (r === FAIL) throw new Error("timeout");
-    const found = new Map((Array.isArray(r) ? r : []).map(x => [String(x.jid).split("@")[0].split(":")[0], x.exists === true]));
-    val.lastErr = "";
-    return nums.map(n => found.get(n) === true);
-  } catch (e) { val.lastErr = e.message; return nums.map(() => null); }
-}
-
-async function getName(num) {
-  const jid = `${num}@s.whatsapp.net`;
-  const c = names.get(jid); if (c) return c;
-  try {
-    const b = await timeout(sock.getBusinessProfile(jid), 5000, null);
-    const d = b?.description?.split("\n")[0].slice(0, 40).trim();
-    if (d) return d;
-  } catch (_) {}
-  return null;
-}
-
-// ── PROGRESO ──
-function progressText(title) {
-  const el = val.start ? Date.now() - val.start : 0;
-  const spd = el > 0 ? (val.scanned / (el / 1000)).toFixed(2) : "0";
-  const n = Math.min(10, Math.round(val.scanned / MAX_SCAN * 10));
-  return `${title}\n${modeLabel()} · ${getOperatorLabel()}\n[${"█".repeat(n)}${"░".repeat(10 - n)}] ${val.scanned}/${MAX_SCAN}\n` +
-    `✅ ${val.valid} · 📈 ${pct(val.valid, val.scanned)}%` + (val.skip ? ` · ⏭️ ${val.skip}` : "") + (val.err ? ` · ❌ ${val.err}` : "") +
-    `\n⚡ ${spd}/s · ⏱️ ${fmtTime(el)}`;
-}
-
-// máx. 1 edición cada 3s para evitar el límite de Telegram
-async function updateLive(txt, rm, force = false) {
-  if (!val.chat) return;
-  const now = Date.now();
-  if (!force && now - lastUpd < (val.chat < 0 ? 5000 : 3000)) return;
-  lastUpd = now;
-  await live(val.chat, txt, { reply_markup: rm });
-}
-
-// ── VALIDACIÓN ──
-async function runValidation() {
-  Object.assign(val, { start: Date.now(), scanned: 0, valid: 0, skip: 0, err: 0, errRow: 0, stop: false, batchCount: 0, lastErr: "", abort: "" });
-  val.currentFile = path.join(LISTS_DIR, `_temp_session_${Date.now()}.txt`);
-  loadChecked();
-  const chat = val.chat;
-  let dcWait = 0, errPauses = 0, lastRest = -1;
-  lastUpd = 0;
-
-  await updateLive(`⚡ *Validando*\n${modeLabel()} · ${getOperatorLabel()}\n🎯 ${MAX_SCAN} escaneos`, kb.running().reply_markup, true);
-
-  try {
-    while (!val.stop && val.scanned < MAX_SCAN) {
-      if (!connected) {
-        if (++dcWait > 3) { val.abort = "WhatsApp desconectado"; break; }
-        await updateLive(`⚠️ Reconectando (${dcWait}/3)...`, kb.running().reply_markup, true);
-        for (let w = 0; !connected && w < 30000 && !val.stop; w += 3000) await sleep(3000);
-        continue;
-      }
-      if (dcWait) { dcWait = 0; val.errRow = 0; }
-
-      if (val.errRow >= MAX_ERR) {
-        if (++errPauses > MAX_ERR_PAUSES) { val.abort = `Errores repetidos${val.lastErr ? ` (${val.lastErr})` : ""}`; break; }
-        await updateLive(`⚠️ Errores seguidos · pausa ${fmtTime(ERR_PAUSE_MS)}`, kb.running().reply_markup, true);
-        await sleep(ERR_PAUSE_MS);
-        val.errRow = 0;
-        continue;
-      }
-
-      if (val.batchCount > 0 && val.batchCount % REST_EVERY === 0 && lastRest !== val.batchCount) {
-        lastRest = val.batchCount;
-        const ms = randRest();
-        await updateLive(`🛡️ Pausa anti-ban ${fmtTime(ms)} · ${val.scanned}/${MAX_SCAN}`, kb.running().reply_markup, true);
-        await sleep(ms);
-        continue;
-      }
-
-      const size = Math.min(BATCH, MAX_SCAN - val.scanned);
-      const batch = [];
-      for (let att = 0; batch.length < size && att < size * 30; att++) {
-        const n = genNum();
-        if (!checked.has(n)) { batch.push(n); checked.add(n); }
-      }
-      if (!batch.length) { val.abort = "Sin números nuevos"; break; }
-
-      const res = await checkNums(batch);
-      val.batchCount++;
-
-      if (res[0] === null) {
-        val.err += batch.length; val.errRow++;
-        batch.forEach(n => checked.delete(n));
-      } else {
-        val.errRow = 0; errPauses = 0;
-        for (let i = 0; i < batch.length && !val.stop; i++) {
-          val.scanned++;
-          if (!res[i]) continue;
-          const name = await timeout(getName(batch[i]), 8000, null).catch(() => null);
-          if (val.mode === "dedicados" && !name) { val.skip++; continue; }
-          val.valid++;
-          saveNum(batch[i], name, val.mode);
-        }
-      }
-
-      await updateLive(progressText("⚡ *Validando*"), kb.running().reply_markup);
-      await sleep(randDelay());
-    }
-  } catch (e) {
-    console.error("[VAL]", e);
-    val.abort = `Error: ${String(e.message || e).slice(0, 100)}`;
-  }
-
-  val.on = false;
-  const el = Date.now() - val.start;
-  const head = val.abort ? `⚠️ *Detenido:* ${esc(val.abort)}` : val.scanned >= MAX_SCAN ? "🏁 *Objetivo alcanzado*" : "⛔ *Detenido*";
-  const body = `${modeLabel()} · ${getOperatorLabel()}\n✅ ${val.valid} válidos · 🔍 ${val.scanned} escaneados · 📈 ${pct(val.valid, val.scanned)}%` +
-    (val.skip ? ` · ⏭️ ${val.skip} sin nombre` : "") + `\n⏱️ ${fmtTime(el)}`;
-
-  if (val.valid > 0 && val.currentFile && fs.existsSync(val.currentFile)) {
-    await live(chat, `${head}\n${body}\n\n📝 *Escribe el nombre de la lista* (2 min)`, {}, true);
-    clearTimeout(waitName.get(chat));
-    waitName.set(chat, setTimeout(() => finalizarLista(chat, `lista-${new Date().toISOString().slice(0, 16).replace(/[T:]/g, "-")}`), 120000));
-  } else {
-    await live(chat, `${head}\n${body}\n_Sin números válidos._`, kb.done(), true);
-    if (val.currentFile) { try { fs.unlinkSync(val.currentFile); } catch (_) {} }
-    val.currentFile = null;
+    try { s.ev.removeAllListeners(); } catch (_) {}
+    a.sock = null;
+    a.timer = setTimeout(() => { connectAccount(a, a.chat).catch(console.error); }, 2000 * a.reconnects);
   }
 }
-
-function finalizarLista(chat, nombre) {
-  if (!val.currentFile || !fs.existsSync(val.currentFile)) {
-    clearTimeout(waitName.get(chat)); waitName.delete(chat);
-    val.currentFile = null;
-    live(chat, "❌ No hay datos para guardar", kb.done(), true);
-    return;
-  }
-  const safe = nombre.replace(/[^a-zA-Z0-9áéíóúñÁÉÍÓÚÑ _-]/g, "").trim().replace(/^[_\s]+/, "").slice(0, 40);
-  if (!safe) { live(chat, "❌ Nombre no válido. Escribe otro:", {}, true); return; }
-  const finalPath = path.join(LISTS_DIR, `${safe}.txt`);
-  if (usedNames.has(safe.toLowerCase()) || fs.existsSync(finalPath)) { live(chat, `❌ Ya existe *${esc(safe)}*. Escribe otro:`, {}, true); return; }
-
-  clearTimeout(waitName.get(chat)); waitName.delete(chat);
-  try { fs.renameSync(val.currentFile, finalPath); }
-  catch (_) {
-    try { fs.copyFileSync(val.currentFile, finalPath); fs.unlinkSync(val.currentFile); }
-    catch (e) { val.currentFile = null; live(chat, `❌ Error al guardar: ${esc(e.message)}`, kb.done(), true); return; }
-  }
-  usedNames.add(safe.toLowerCase());
-  val.currentFile = null;
-  const count = countLines(finalPath);
-  live(chat, `✅ *Guardada:* ${esc(safe)}.txt · ${count} números`, kb.done(), true);
-  bot.sendDocument(chat, finalPath, { caption: `📄 ${safe} — ${count} números · ${getOperatorLabel()}` }, { filename: `${safe}.txt`, contentType: "text/plain" })
-    .catch(e => console.error("[DOC]", e.message));
+async function addAccount(chat) {
+  const previous = accounts.get(linking.get(chat));
+  if (previous) return send(chat, "⏳ Ya hay una vinculación en curso.", keyboard([[button("❌ Cancelar", `cancel:${previous.id}`)]]));
+  const id = crypto.randomBytes(8).toString("hex");
+  const a = accountState(id); a.chat = chat;
+  accounts.set(id, a); linking.set(chat, id);
+  await send(chat, "🔄 Generando QR…", keyboard([[button("❌ Cancelar", `cancel:${id}`)]]));
+  if (accounts.get(id) === a) await connectAccount(a, chat);
 }
-
-// ── ACCIONES ──
-function showMenu(chat, fresh) {
-  live(chat, `🤖 *Validator v17*\n📱 ${connected ? "🟢 Vinculado" : "🔴 Sin cuenta"} · 🎯 ${MAX_SCAN} escaneos`, kb.main(), fresh);
-}
-
-function askOperator(chat, fresh) {
-  if (!connected) return live(chat, "❌ WhatsApp no vinculado", kb.main(), fresh);
-  if (val.on) return live(chat, "⚠️ Validación en curso", kb.running(), fresh);
-  if (waitName.size) return live(chat, "📝 Primero escribe el nombre de la lista anterior.", {}, true);
-  live(chat, "📡 *Operador:*", kb.operator(), fresh);
-}
-
-function startVal(chat, mode) {
-  if (!connected) return live(chat, "❌ WhatsApp no vinculado", kb.main());
-  if (val.on) return live(chat, "⚠️ Validación en curso", kb.running());
-  if (waitName.size) return live(chat, "📝 Primero escribe el nombre de la lista anterior.", {}, true);
-  val.on = true; val.chat = chat; val.mode = mode; val.operator = selOp;
-  runValidation().catch(e => { val.on = false; console.error(e); live(chat, `💥 ${esc(e.message)}`, kb.done(), true); });
-}
-
-function sendStatus(chat, fresh) {
-  if (!val.on) return live(chat, "ℹ️ No hay validación en curso", kb.main(), fresh);
-  live(chat, progressText("📊 *Estado*"), kb.running(), fresh);
-}
-
-function doStop(chat, fresh) {
-  if (!val.on) return live(chat, "ℹ️ No hay validación en curso", kb.main(), fresh);
-  val.stop = true;
-  live(chat, "⛔ Deteniendo...", {}, fresh);
-}
-
-function doConnect(chat, fresh, resume = false) {
-  if (val.on) return live(chat, "⚠️ Detén la validación primero", kb.running(), fresh);
-  if (connected) return live(chat, "✅ Ya hay una cuenta vinculada. Desconecta primero.", kb.main(), fresh);
-  destroy(); reconnN = 0;
-  if (!resume) wipeAuth();
-  live(chat, resume ? "🔄 Reconectando..." : "🔄 Generando QR...", {}, fresh);
-  connectWA(chat).catch(e => { connecting = false; live(chat, `❌ ${esc(e.message)}`, kb.main(), true); });
-}
-
-async function doDisconnect(chat, fresh) {
-  if (!connected && !sock && !connecting) return live(chat, "ℹ️ No hay cuenta vinculada", kb.main(), fresh);
-  if (val.on) return live(chat, "⚠️ Detén la validación primero", kb.running(), fresh);
-  const s = sock;
+async function removeAccount(chat, id) {
+  const a = accounts.get(id);
+  if (!a) return showAccounts(chat);
+  if (busyAccount(id)) return send(chat, "⚠️ Detén primero la comprobación que está usando esta cuenta.");
+  const s = a.sock;
+  // Primero se solicita el cierre remoto con el socket aún abierto.
+  a.attempt++;
+  clearTimeout(a.timer); clearTimeout(a.qrTimer);
+  let remoteClosed = false;
   if (s) {
     try { s.ev.removeAllListeners(); } catch (_) {}
-    if (connected) { try { await timeout(s.logout(), 8000); } catch (_) {} }
+    try { await deadline(s.logout(), 8000); remoteClosed = true; } catch (_) {}
   }
-  destroy(); wipeAuth();
-  live(chat, "🔴 Cuenta desvinculada", kb.main(), fresh);
+  stopSocket(a);
+  await deleteQR(a);
+  accounts.delete(id);
+  if (linking.get(a.chat) === id) linking.delete(a.chat);
+  if (activeId === id) activeId = added()[0]?.id || null;
+  await a.persist.catch(() => {});
+  fs.rmSync(path.join(AUTH_ROOT, id), { recursive: true, force: true });
+  await saveRegistry();
+  if (!remoteClosed) await send(chat, "ℹ️ La sesión se ha eliminado de este bot, pero no se pudo confirmar el cierre remoto. Revisa WhatsApp → Dispositivos vinculados para cerrarla también allí.");
+  return showAccounts(chat);
 }
 
-function getLists() {
-  return fs.readdirSync(LISTS_DIR)
-    .filter(f => f.endsWith(".txt") && !f.startsWith("_temp_"))
-    .map(f => ({ f, t: fs.statSync(path.join(LISTS_DIR, f)).mtimeMs }))
-    .sort((a, b) => b.t - a.t).map(x => x.f);
+// Solo se aceptan números aportados por el usuario. No se generan números,
+// no se consultan perfiles ni se extraen nombres de terceros.
+function parseContacts(text) {
+  const numbers = new Set();
+  let rejected = 0;
+  for (const raw of text.replace(/^\uFEFF/, "").split(/\r?\n/)) {
+    if (!raw.trim()) continue;
+    // TXT: un número por línea. CSV: primera columna, separada por ; , o tab.
+    let value = raw.trim().match(/^"((?:[^"]|"")*)"(?:[;,\t]|$)/)?.[1] ?? raw.split(/[;,\t]/)[0].trim();
+    value = value.replace(/""/g, '"').trim();
+    if (/^(tel[eé]fono|phone|mobile|m[oó]vil|numero|n[uú]mero)$/i.test(value)) continue;
+    value = value.replace(/[\s().-]/g, "").replace(/^00/, "+");
+    if (!/^\+?[1-9]\d{7,14}$/.test(value)) { rejected++; continue; }
+    numbers.add(value.replace(/^\+/, ""));
+    if (numbers.size > MAX_CONTACTS) throw new Error(`Máximo ${MAX_CONTACTS} contactos por importación.`);
+  }
+  return { numbers: [...numbers], rejected };
 }
-
-function sendMyLists(chat, fresh) {
+function showLeads(chat, msg) {
+  return page(chat, "👥 <b>Leads · contactos propios</b>\n\nImporta un TXT (un número por línea) o un CSV (teléfono en la primera columna). Incluye el prefijo internacional, por ejemplo +34612345678.\n\nSolo contactos propios o con consentimiento. No se generan números ni se recopilan nombres o perfiles.", keyboard([[button("📤 Importar contactos", "import")], [button("📂 Listas guardadas", "lists")], [button("🏠 Menú", "main")]]), msg);
+}
+async function receiveContacts(chat, text) {
+  if (jobs.has(chat)) return send(chat, "⚠️ Hay una comprobación en curso.");
+  const parsed = parseContacts(text);
+  if (!parsed.numbers.length) return send(chat, "❌ No se encontraron números válidos. Incluye el prefijo internacional y un teléfono por línea.");
+  const token = crypto.randomBytes(6).toString("hex");
+  imports.set(chat, { ...parsed, token, expires: Date.now() + 15 * 60000 });
+  return send(chat, `📥 <b>${parsed.numbers.length} contactos únicos importados</b>\n${parsed.rejected} líneas descartadas.\n\nConfirma que son contactos propios o que tienes consentimiento para comprobar si utilizan WhatsApp. Se utilizará la cuenta activa y no se consultarán nombres ni perfiles.\n\nLa importación caduca en 15 minutos.`, keyboard([[button("✅ Tengo permiso · comprobar", `check:${token}`)], [button("❌ Descartar", `discard:${token}`)]]));
+}
+async function checkContacts(chat, token) {
+  if (jobs.has(chat)) return send(chat, "⏳ Ya hay una comprobación en curso.");
+  const input = imports.get(chat);
+  if (!input?.numbers || input.token !== token || Date.now() > input.expires) return send(chat, "⌛ Importación caducada. Vuelve a importar los contactos.");
+  const a = active();
+  if (!a?.connected || !a.sock) return send(chat, "❌ Conecta y activa una cuenta en Cuentas antes de comprobar los contactos.");
+  imports.delete(chat);
+  const job = { accountId: a.id, stop: false, checked: 0, found: [], absent: 0, unknown: 0 };
+  jobs.set(chat, job);
+  const m = await send(chat, `⏳ Comprobando ${input.numbers.length} contactos con +${html(a.phone)}…`, keyboard([[button("⛔ Detener", "stop")]]));
+  let error = "";
   try {
-    listCache = getLists().slice(0, 20);
-    if (!listCache.length) return live(chat, "📂 Sin listas guardadas", kb.main(), fresh);
-    const txt = "📂 *Listas*\n" + listCache.map(f => `📄 ${esc(f.replace(/\.txt$/, ""))} — ${countLines(path.join(LISTS_DIR, f))}`).join("\n");
-    const rows = listCache.map((f, i) => [btn(`📥 ${f.replace(/\.txt$/, "").slice(0, 30)}`, `dl_${i}`)]);
-    rows.push([btn("🏠 Menú", "main")]);
-    live(chat, txt, markup(rows), fresh);
-  } catch (e) { console.error("[LISTS]", e.message); live(chat, "❌ Error al listar", kb.main(), fresh); }
+    for (let i = 0; i < input.numbers.length && !job.stop; i += 10) {
+      if (!a.connected || !a.sock) throw new Error("Cuenta desconectada; no se cambia a otra cuenta automáticamente.");
+      const batch = input.numbers.slice(i, i + 10);
+      const result = await deadline(a.sock.onWhatsApp(...batch), 25000);
+      if (!Array.isArray(result)) throw new Error("WhatsApp no devolvió un resultado válido.");
+      const found = new Map(result.map(r => [String(r.jid || "").split("@")[0].split(":")[0], r.exists]));
+      for (const n of batch) {
+        if (found.get(n) === true) job.found.push(n);
+        else if (found.get(n) === false) job.absent++;
+        else job.unknown++;
+      }
+      job.checked += batch.length;
+      if (i + 10 < input.numbers.length && !job.stop) await wait(1000);
+    }
+  } catch (e) { error = e.message; }
+  finally { jobs.delete(chat); }
+  const unprocessed = input.numbers.length - job.checked;
+  const title = error ? "⚠️ Comprobación interrumpida" : job.stop ? "⛔ Comprobación detenida" : "✅ Comprobación terminada";
+  await page(chat, `${title}\n\nProcesados: ${job.checked}/${input.numbers.length}\nCon WhatsApp: ${job.found.length}\nSin WhatsApp confirmado: ${job.absent}\nSin resultado concluyente: ${job.unknown}\nPendientes: ${unprocessed}${error ? `\n\n${html(error)}` : ""}`, keyboard([[button("👥 Leads", "leads"), button("🏠 Menú", "main")]]), m);
+  if (job.found.length) {
+    const name = `contactos-${new Date().toISOString().replace(/[:.]/g, "-")}-${crypto.randomBytes(3).toString("hex")}.txt`;
+    const file = path.join(LISTS, name);
+    fs.writeFileSync(file, job.found.map(n => "+" + n).join("\n") + "\n", { mode: 0o600 });
+    await bot.sendDocument(chat, file, { caption: `${job.found.length} contactos importados con WhatsApp. Cuenta utilizada: +${a.phone}` }, { filename: name, contentType: "text/plain" });
+  }
 }
-
-// ── CALLBACKS ──
-bot.on("callback_query", async q => {
-  bot.answerCallbackQuery(q.id).catch(() => {});
-  const chat = q.message?.chat?.id, d = q.data || "";
-  if (!chat || !authorized(q.from, chat)) return;
-  lastChat = chat;
-
-  if (d === "main") return showMenu(chat);
-  if (d === "new_session") return doConnect(chat, false, false);
-  if (d === "reconnect") return doConnect(chat, false, true);
-  if (d === "validate") return askOperator(chat);
-  if (d === "status") return sendStatus(chat);
-  if (d === "stop") return doStop(chat);
-  if (d === "my_lists") return sendMyLists(chat);
-  if (d === "disconnect") return doDisconnect(chat);
-
-  if (d === "cancel_qr") {
-    const m = qrMsgId; destroy();
-    return m ? editCaption(chat, m, "❌ Conexión cancelada", kb.main().reply_markup) : live(chat, "❌ Conexión cancelada", kb.main());
+function listFiles() { return fs.readdirSync(LISTS).filter(f => /^contactos-[a-zA-Z0-9.-]+\.txt$/.test(f)).sort().reverse(); }
+function showLists(chat, msg) {
+  const rows = listFiles().slice(0, 30).map(f => [button(`📥 ${f.slice(0, 36)}`, `file:${f}`)]);
+  rows.push([button("🔙 Leads", "leads"), button("🏠 Menú", "main")]);
+  return page(chat, "📂 <b>Listas guardadas</b>\nLas 30 más recientes procedentes de contactos importados con confirmación de permiso.", keyboard(rows), msg);
+}
+async function callback(q) {
+  const chat = q.message?.chat?.id;
+  if (!chat || !allowed(q.from, chat)) return;
+  users.set(chat, q.from);
+  const d = q.data || "";
+  const [action, id] = d.split(":");
+  if (action === "main") return showMenu(chat, q.message);
+  if (action === "multi") return showMulti(chat, q.message);
+  if (action === "accounts") return showAccounts(chat, q.message);
+  if (action === "account") return showAccount(chat, id, q.message);
+  if (action === "add") return addAccount(chat);
+  if (action === "cancel") {
+    const a = accounts.get(id);
+    if (a && a.chat === chat && !a.connected) await discardPending(a);
+    return showMenu(chat, q.message?.photo ? undefined : q.message);
   }
-
-  if (["op_digi", "op_vodafone", "op_movistar", "op_orange", "op_todos"].includes(d)) {
-    if (val.on) return live(chat, "⚠️ Validación en curso", kb.running());
-    selOp = d.slice(3);
-    return live(chat, `${getOperatorLabel(selOp)}\n\n🎯 *Modo:*\n👥 Leads = todos los válidos\n⭐ Dedicado = solo con nombre`, kb.mode());
+  if (action === "use") {
+    if (accounts.get(id)?.registered) { activeId = id; await saveRegistry(); }
+    return showAccount(chat, id, q.message);
   }
-
-  if (d === "go_leads") return startVal(chat, "leads");
-  if (d === "go_dedicados") return startVal(chat, "dedicados");
-
-  if (d.startsWith("dl_")) {
-    const f = listCache[Number(d.slice(3))];
-    const fp = f && path.join(LISTS_DIR, f);
-    if (!fp || !fs.existsSync(fp)) return live(chat, "❌ Lista no encontrada. Abre 📂 otra vez.", kb.main());
-    const nm = f.replace(/\.txt$/, "");
-    bot.sendDocument(chat, fp, { caption: `📄 ${nm} — ${countLines(fp)} números` }, { filename: f, contentType: "text/plain" })
-      .catch(e => live(chat, `❌ ${esc(e.message)}`, {}, true));
+  if (action === "retry") {
+    const a = accounts.get(id);
+    if (a?.registered) { a.reconnects = 0; await connectAccount(a, chat); }
+    return showAccount(chat, id, q.message);
   }
-});
-
-// ── COMANDOS ──
-const cmd = (name, fn) => bot.onText(new RegExp(`^/${name}(?:@\\w+)?(?:\\s|$)`), m => {
-  if (!authorized(m.from, m.chat.id)) return;
-  lastChat = m.chat.id;
-  fn(m.chat.id, true);
-});
-cmd("start", showMenu);
-cmd("conectar", (c, f) => doConnect(c, f, false));
-cmd("validar", askOperator);
-cmd("estado", sendStatus);
-cmd("parar", doStop);
-cmd("listas", sendMyLists);
-cmd("desconectar", doDisconnect);
-
-// /id: te dice tu ID y el del chat (para configurar ALLOWED_ID / ALLOWED_CHAT_ID)
-bot.onText(/^\/id(?:@\w+)?(?:\s|$)/, m =>
-  bot.sendMessage(m.chat.id, `🆔 Tu ID: ${m.from?.id}\n💬 Chat: ${m.chat.id}\n👤 @${m.from?.username || "-"}`).catch(() => {}));
-
-// ── TEXTO: nombre de lista ──
-bot.on("message", m => {
-  if (!m.text || m.text.startsWith("/") || !isAllowedUser(m.from) || !chatOk(m.chat.id)) return;
-  lastChat = m.chat.id;
-  if (waitName.has(m.chat.id)) finalizarLista(m.chat.id, m.text.trim());
-});
-
-// ── SHUTDOWN ──
-function shutdown(sig) {
-  console.log(`[${sig}] Cerrando...`);
-  if (val.on) val.stop = true;
-  destroy();
-  try { bot.stopPolling(); } catch (_) {}
+  if (action === "remove") return page(chat, "¿Desvincular esta cuenta? Las demás cuentas no se modificarán.", keyboard([[button("Sí, desvincular", `confirmremove:${id}`)], [button("Cancelar", `account:${id}`)]]), q.message);
+  if (action === "confirmremove") return removeAccount(chat, id);
+  if (action === "leads") return showLeads(chat, q.message);
+  if (action === "import") {
+    if (jobs.has(chat)) return send(chat, "⚠️ Detén primero la comprobación en curso.");
+    imports.set(chat, { awaiting: true });
+    return page(chat, `📤 Envía un archivo TXT o CSV (máximo 1 MB y ${MAX_CONTACTS} contactos), o pega un teléfono por línea con prefijo internacional.`, keyboard([[button("❌ Cancelar importación", "cancelimport")]]), q.message);
+  }
+  if (action === "cancelimport") { imports.delete(chat); return showLeads(chat, q.message); }
+  if (action === "discard") { if (imports.get(chat)?.token === id) imports.delete(chat); return showLeads(chat, q.message); }
+  if (action === "check") return checkContacts(chat, id);
+  if (action === "stop") { const j = jobs.get(chat); if (j) j.stop = true; return send(chat, j ? "⛔ Deteniendo al terminar la consulta en curso…" : "ℹ️ No hay una comprobación en curso."); }
+  if (action === "lists") return showLists(chat, q.message);
+  if (action === "file") {
+    const name = d.slice(5);
+    if (!listFiles().includes(name)) return send(chat, "❌ Lista no encontrada.");
+    return bot.sendDocument(chat, path.join(LISTS, name));
+  }
+}
+async function incoming(m) {
+  const chat = m.chat.id;
+  if (!allowed(m.from, chat)) return;
+  users.set(chat, m.from);
+  const command = m.text?.match(/^\/(\w+)(?:@\w+)?(?:\s|$)/)?.[1];
+  if (command === "start") return showMenu(chat);
+  if (command === "conectar") return addAccount(chat);
+  if (command === "cuentas") return showAccounts(chat);
+  if (command === "validar" || command === "leads") return showLeads(chat);
+  if (command === "listas") return showLists(chat);
+  if (command === "parar") { const j = jobs.get(chat); if (j) j.stop = true; return send(chat, j ? "⛔ Deteniendo…" : "ℹ️ No hay una comprobación en curso."); }
+  if (command === "estado") { const j = jobs.get(chat); return send(chat, j ? `Procesados: ${j.checked}\nCon WhatsApp: ${j.found.length}` : "ℹ️ No hay una comprobación en curso."); }
+  if (command === "desconectar") return showAccounts(chat);
+  if (command === "id") return send(chat, `Tu ID: ${m.from.id}\nChat: ${chat}`);
+  if (command) return;
+  if (m.document) {
+    if (!imports.get(chat)?.awaiting) return send(chat, "Abre Leads → Importar contactos antes de enviar un archivo.");
+    if (!/\.(txt|csv)$/i.test(m.document.file_name || "") || m.document.file_size > MAX_BYTES) return send(chat, "❌ Usa un TXT o CSV de hasta 1 MB.");
+    const temporary = path.join(DATA, "importaciones_temporales");
+    fs.mkdirSync(temporary, { recursive: true });
+    let file;
+    try {
+      file = await bot.downloadFile(m.document.file_id, temporary);
+      if (fs.statSync(file).size > MAX_BYTES) throw new Error("El archivo supera 1 MB.");
+      return await receiveContacts(chat, fs.readFileSync(file, "utf8"));
+    } finally { if (file) fs.rmSync(file, { force: true }); }
+  }
+  if (m.text && imports.get(chat)?.awaiting) {
+    if (Buffer.byteLength(m.text) > MAX_BYTES) throw new Error("El texto supera 1 MB.");
+    return receiveContacts(chat, m.text);
+  }
+}
+async function start() {
+  if (!TOKEN || TOKEN.startsWith("PEGA_")) throw new Error("Falta BOT_TOKEN en .env o en las variables de entorno.");
+  loadAccounts();
+  await saveRegistry();
+  bot = new TelegramBot(TOKEN, { polling: true });
+  bot.on("polling_error", e => console.error("[Telegram]", /409/.test(e.message) ? "Otra instancia está usando el mismo bot." : e.message));
+  bot.on("error", e => console.error("[Telegram]", e.message));
+  bot.on("callback_query", q => {
+    bot.answerCallbackQuery(q.id).catch(() => {});
+    callback(q).catch(e => { console.error(e); if (q.message?.chat?.id && allowed(q.from, q.message.chat.id)) send(q.message.chat.id, `❌ ${html(e.message)}`).catch(console.error); });
+  });
+  bot.on("message", m => incoming(m).catch(e => { console.error(e); if (allowed(m.from, m.chat.id)) send(m.chat.id, `❌ ${html(e.message)}`).catch(console.error); }));
+  await bot.setMyCommands([{ command: "start", description: "Menú" }, { command: "conectar", description: "Añadir cuenta por QR" }, { command: "cuentas", description: "Gestionar cuentas" }, { command: "leads", description: "Importar contactos con permiso" }, { command: "estado", description: "Progreso" }, { command: "parar", description: "Detener comprobación" }, { command: "listas", description: "Listas guardadas" }]).catch(() => {});
+  for (const a of added()) connectAccount(a).catch(console.error);
+  console.log(`Multicuenta v19 · ${added().length} cuentas · datos en ${DATA}`);
+}
+async function shutdown() {
+  shuttingDown = true;
+  for (const j of jobs.values()) j.stop = true;
+  for (const a of accounts.values()) stopSocket(a);
+  await Promise.all([...accounts.values()].map(a => a.persist.catch(() => {})));
+  await writeQueue.catch(() => {});
+  if (bot) await bot.stopPolling().catch(() => {});
   process.exit(0);
 }
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("uncaughtException", e => console.error("[FATAL]", e.stack || e.message));
-process.on("unhandledRejection", r => console.error("[FATAL]", r));
-
-// ── MAIN ──
-console.log(`═══ Validator v17 · objetivo ${MAX_SCAN} escaneos · datos en ${path.resolve(DATA_DIR)} ═══`);
-if (hasCreds()) { console.log("Reconectando..."); connectWA(null).catch(e => { connecting = false; console.error("[WA]", e.message); }); }
-else console.log("Sin sesión. Esperando /conectar...");
-console.log(`Acceso: ${ALLOWED_ID ? "ID " + ALLOWED_ID : "@" + ALLOWED_USERNAME}${ALLOWED_CHAT ? " · grupo " + ALLOWED_CHAT : ""}`);
+if (require.main === module) {
+  start().catch(e => { console.error("[Inicio]", e.message); process.exitCode = 1; });
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+module.exports = { parseContacts, html };

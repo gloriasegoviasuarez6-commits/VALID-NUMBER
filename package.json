@@ -1,8 +1,8 @@
 {
   "name": "whatsapp-validator-digi",
-  "version": "17.0.0",
+  "version": "19.0.0",
   "private": true,
-  "description": "Bot validador de números WhatsApp (DIGI + Vodafone) con Baileys y Telegram",
+  "description": "Gestión multicuenta WhatsApp e importación de contactos con consentimiento",
   "main": "index.js",
   "scripts": { "start": "node index.js" },
   "dependencies": {
