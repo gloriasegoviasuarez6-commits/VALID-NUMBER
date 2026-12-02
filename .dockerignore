@@ -1,0 +1,6 @@
+node_modules
+auth_session
+listas
+.env
+.git
+*.log

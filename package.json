@@ -1,0 +1,15 @@
+{
+  "name": "whatsapp-validator-digi",
+  "version": "17.0.0",
+  "private": true,
+  "description": "Bot validador de números WhatsApp (DIGI + Vodafone) con Baileys y Telegram",
+  "main": "index.js",
+  "scripts": { "start": "node index.js" },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.16",
+    "node-telegram-bot-api": "^0.66.0",
+    "pino": "^9.6.0",
+    "qrcode": "^1.5.4"
+  },
+  "engines": { "node": ">=18.0.0" }
+}
