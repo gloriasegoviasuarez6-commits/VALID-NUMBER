@@ -19,8 +19,14 @@ const fs = require("fs");
 const path = require("path");
 
 // ── CONFIG (todo por variables de entorno) ──
-const TOKEN = process.env.BOT_TOKEN;
-if (!TOKEN || TOKEN.startsWith("PEGA_")) { console.error("❌ Falta la variable BOT_TOKEN"); process.exit(1); }
+const TOKEN = (process.env.BOT_TOKEN || process.env.TELEGRAM_TOKEN || process.env.TOKEN || "").trim().replace(/^["']|["']$/g, "");
+if (!TOKEN || TOKEN.startsWith("PEGA_")) {
+  const seen = Object.keys(process.env).filter(k => /TOKEN|BOT|ALLOWED|DATA_DIR|MAX_SCAN/i.test(k));
+  console.error("❌ Falta la variable BOT_TOKEN. Ponla en Railway → tu servicio → Variables (el .env no se sube).");
+  console.error("Variables recibidas con nombre parecido:", seen.length ? seen.join(", ") : "ninguna");
+  setTimeout(() => process.exit(1), 60000); // evita reinicios en bucle y spam de logs
+  return;
+}
 const ALLOWED_USERNAME = (process.env.ALLOWED_USERNAME || "K11000K").toLowerCase();
 const RAW_ID = Number(process.env.ALLOWED_ID) || null;
 const ALLOWED_ID = RAW_ID > 0 ? RAW_ID : null;                      // ID de persona (positivo)
