@@ -6,7 +6,8 @@ Puedes ponerlas en el archivo `.env` (local) o en Railway → Variables.
 | Variable | Descripción |
 |---|---|
 | `BOT_TOKEN` | **Obligatoria.** Token de @BotFather |
-| `ALLOWED_ID` | Tu ID numérico de Telegram (recomendado; si no, se usa el username) |
+| `ALLOWED_ID` | Tu ID de persona (positivo). Si está vacío se usa el username |
+| `ALLOWED_CHAT_ID` | ID del grupo (negativo, opcional). Escribe `/id` en el grupo para verlo |
 | `ALLOWED_USERNAME` | Por defecto `K11000K` |
 | `DATA_DIR` | Carpeta de sesión y listas. En Railway: `/data` |
 | `MAX_SCAN` | Escaneos por validación (por defecto 1600) |
@@ -23,7 +24,7 @@ BOT_TOKEN=xxxx node index.js
 ```
 
 ## Comandos
-`/start` · `/conectar` · `/validar` · `/estado` · `/parar` · `/listas` · `/desconectar`
+`/id` · `/start` · `/conectar` · `/validar` · `/estado` · `/parar` · `/listas` · `/desconectar`
 
 ## Grupo
 1. Añade el bot al grupo.

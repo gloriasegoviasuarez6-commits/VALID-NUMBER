@@ -22,7 +22,9 @@ const path = require("path");
 const TOKEN = process.env.BOT_TOKEN;
 if (!TOKEN || TOKEN.startsWith("PEGA_")) { console.error("❌ Falta la variable BOT_TOKEN"); process.exit(1); }
 const ALLOWED_USERNAME = (process.env.ALLOWED_USERNAME || "K11000K").toLowerCase();
-const ALLOWED_ID = Number(process.env.ALLOWED_ID) || null; // más seguro que el username
+const RAW_ID = Number(process.env.ALLOWED_ID) || null;
+const ALLOWED_ID = RAW_ID > 0 ? RAW_ID : null;                      // ID de persona (positivo)
+const ALLOWED_CHAT = Number(process.env.ALLOWED_CHAT_ID) || (RAW_ID < 0 ? RAW_ID : null); // ID de grupo (negativo)
 const DATA_DIR = process.env.DATA_DIR || ".";
 const AUTH = path.join(DATA_DIR, "auth_session");
 const LISTS_DIR = path.join(DATA_DIR, "listas");
@@ -44,6 +46,12 @@ const PREFIJOS_MOVISTAR = ["608", "609", "618", "619", "628", "629", "638", "639
 const PREFIJOS_ORANGE = ["606", "616", "626", "636", "646", "656", "666", "676", "686", "696"].map(x => "34" + x);
 
 const isAllowedUser = u => !!u && (ALLOWED_ID ? u.id === ALLOWED_ID : (u.username || "").toLowerCase() === ALLOWED_USERNAME);
+const chatOk = id => !ALLOWED_CHAT || id > 0 || id === ALLOWED_CHAT; // privado siempre; grupos solo el configurado
+function authorized(u, chatId) {
+  const ok = isAllowedUser(u) && chatOk(chatId);
+  if (!ok) console.log(`[ACCESO] ignorado: user=${u?.id} @${u?.username || "-"} chat=${chatId}`);
+  return ok;
+}
 
 // ── ESTADO ──
 const log = pino({ level: "silent" });
@@ -562,7 +570,7 @@ function sendMyLists(chat, fresh) {
 bot.on("callback_query", async q => {
   bot.answerCallbackQuery(q.id).catch(() => {});
   const chat = q.message?.chat?.id, d = q.data || "";
-  if (!chat || !isAllowedUser(q.from)) return;
+  if (!chat || !authorized(q.from, chat)) return;
   lastChat = chat;
 
   if (d === "main") return showMenu(chat);
@@ -600,7 +608,7 @@ bot.on("callback_query", async q => {
 
 // ── COMANDOS ──
 const cmd = (name, fn) => bot.onText(new RegExp(`^/${name}(?:@\\w+)?(?:\\s|$)`), m => {
-  if (!isAllowedUser(m.from)) return;
+  if (!authorized(m.from, m.chat.id)) return;
   lastChat = m.chat.id;
   fn(m.chat.id, true);
 });
@@ -612,9 +620,13 @@ cmd("parar", doStop);
 cmd("listas", sendMyLists);
 cmd("desconectar", doDisconnect);
 
+// /id: te dice tu ID y el del chat (para configurar ALLOWED_ID / ALLOWED_CHAT_ID)
+bot.onText(/^\/id(?:@\w+)?(?:\s|$)/, m =>
+  bot.sendMessage(m.chat.id, `🆔 Tu ID: ${m.from?.id}\n💬 Chat: ${m.chat.id}\n👤 @${m.from?.username || "-"}`).catch(() => {}));
+
 // ── TEXTO: nombre de lista ──
 bot.on("message", m => {
-  if (!m.text || m.text.startsWith("/") || !isAllowedUser(m.from)) return;
+  if (!m.text || m.text.startsWith("/") || !isAllowedUser(m.from) || !chatOk(m.chat.id)) return;
   lastChat = m.chat.id;
   if (waitName.has(m.chat.id)) finalizarLista(m.chat.id, m.text.trim());
 });
@@ -636,3 +648,4 @@ process.on("unhandledRejection", r => console.error("[FATAL]", r));
 console.log(`═══ Validator v17 · objetivo ${MAX_SCAN} escaneos · datos en ${path.resolve(DATA_DIR)} ═══`);
 if (hasCreds()) { console.log("Reconectando..."); connectWA(null).catch(e => { connecting = false; console.error("[WA]", e.message); }); }
 else console.log("Sin sesión. Esperando /conectar...");
+console.log(`Acceso: ${ALLOWED_ID ? "ID " + ALLOWED_ID : "@" + ALLOWED_USERNAME}${ALLOWED_CHAT ? " · grupo " + ALLOWED_CHAT : ""}`);
